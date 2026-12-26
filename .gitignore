@@ -6,3 +6,4 @@ Cargo.lock
 .env
 .localforge/
 .agents/handoff.md
+.agents/.receipt.json
