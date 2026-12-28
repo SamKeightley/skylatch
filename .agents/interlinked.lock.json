@@ -131,6 +131,10 @@
       "source": "templates/domains/ai-and-agent-systems/skills/eval-and-tool-audit/SKILL.md",
       "sha256": "7bc4ba3444e356ad0d2a5a0f43dc2d29eecf4d00726b5a8555490c200f98c809"
     },
+    ".agents/skills/garbage-collect/SKILL.md": {
+      "source": "templates/core/.agents/skills/garbage-collect/SKILL.md",
+      "sha256": "385af0600b7ca5f9917c6d9e217b4ea113b1b30919e09d0fc204fbf2f8e8e2b1"
+    },
     ".agents/skills/git-pr-workflow/SKILL.md": {
       "source": "templates/core/.agents/skills/git-pr-workflow/SKILL.md",
       "sha256": "18ec25391bc13a4996d03efe6580e544ad05f48aaee5c8b8127009fc87ddb9ac"
