@@ -22,8 +22,9 @@ pub use approval::{
 };
 pub use audit::{AuditEvent, AuditLog, AuditOutcome};
 pub use config::{
-    Capability, CommandPolicy, Config, PermissionTier, RepositoryConfig, ServerConfig,
-    TunnelConfig, TunnelKind,
+    Capability, CommandPolicy, Config, McpServerConfig, PermissionTier, RepositoryConfig,
+    SCRUBBED_ENV_VARS, ServerConfig, TunnelConfig, TunnelKind, is_scrubbed_env_var,
+    is_valid_mcp_server_name,
 };
 pub use error::{CoreError, CoreResult};
 pub use registry::WorkspaceRegistry;

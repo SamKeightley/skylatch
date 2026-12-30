@@ -1,5 +1,6 @@
 //! Persistent configuration, permission tiers, and command safety policies.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
@@ -12,6 +13,33 @@ pub const DEFAULT_MCP_PORT: u16 = 7878;
 
 /// Default port for the localhost-only administration web dashboard.
 pub const DEFAULT_DASHBOARD_PORT: u16 = 7879;
+
+/// Sensitive host environment variables scrubbed before spawning any subprocess
+/// (including downstream stdio MCP servers).
+pub const SCRUBBED_ENV_VARS: &[&str] = &[
+    "CLOUDFLARE_TUNNEL_TOKEN",
+    "TUNNEL_TOKEN",
+    "SKYLATCH_CONFIG",
+];
+
+/// Returns `true` if `name` matches one of [`SCRUBBED_ENV_VARS`] (ASCII case-insensitive).
+pub fn is_scrubbed_env_var(name: &str) -> bool {
+    SCRUBBED_ENV_VARS
+        .iter()
+        .any(|var| var.eq_ignore_ascii_case(name))
+}
+
+/// Returns `true` if `name` is a valid downstream MCP server alias.
+///
+/// Server aliases must be non-empty, consist only of ASCII alphanumerics, `-`,
+/// or `_`, and must not contain `__` (reserved as the `<server>__<tool>` namespace separator).
+pub fn is_valid_mcp_server_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.contains("__")
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
 
 /// Top-level persistent configuration for `Skylatch`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -35,6 +63,15 @@ pub struct Config {
     /// Registered local repositories exposed to MCP agents.
     #[serde(default)]
     pub repositories: Vec<RepositoryConfig>,
+
+    /// Optional downstream stdio MCP servers to proxy and multiplex under
+    /// `<server>__<tool>` namespaces. Accepts both `mcp_servers` and `mcpServers`.
+    #[serde(
+        default,
+        alias = "mcpServers",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub mcp_servers: BTreeMap<String, McpServerConfig>,
 }
 
 impl Config {
@@ -366,6 +403,41 @@ pub struct RepositoryConfig {
     pub require_approval: bool,
 }
 
+/// Configuration for an optional downstream stdio MCP server proxied by `Skylatch`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct McpServerConfig {
+    /// Executable path or command name to spawn directly (never via a shell).
+    pub command: String,
+
+    /// Command-line arguments passed verbatim to `command`.
+    #[serde(default)]
+    pub args: Vec<String>,
+
+    /// Additional environment variables passed to the subprocess.
+    /// Sensitive `Skylatch` variables listed in [`SCRUBBED_ENV_VARS`] are always stripped.
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+
+    /// Optional working directory for the downstream subprocess.
+    #[serde(default)]
+    pub cwd: Option<PathBuf>,
+
+    /// When `true`, this server is retained in config but not started.
+    #[serde(default)]
+    pub disabled: bool,
+}
+
+impl McpServerConfig {
+    /// Returns a copy of [`Self::env`] with all [`SCRUBBED_ENV_VARS`] removed.
+    pub fn sanitized_env(&self) -> BTreeMap<String, String> {
+        self.env
+            .iter()
+            .filter(|(k, _)| !is_scrubbed_env_var(k))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect()
+    }
+}
+
 fn default_host() -> String {
     "127.0.0.1".to_owned()
 }
@@ -446,5 +518,74 @@ mod tests {
                 assert_eq!(loaded, cfg);
             }
         }
+    }
+
+    #[test]
+    fn config_deserializes_legacy_without_mcp_servers() {
+        let raw = r"
+[server]
+mcp_port = 7878
+";
+        let parsed: Result<Config, _> = toml::from_str(raw);
+        assert!(parsed.is_ok());
+        if let Ok(cfg) = parsed {
+            assert!(cfg.mcp_servers.is_empty());
+        }
+    }
+
+    #[test]
+    fn config_supports_mcp_servers_and_camel_case_alias() {
+        let snake = r#"
+[mcp_servers.echo]
+command = "echo-mcp"
+args = ["--stdio"]
+cwd = "/tmp"
+disabled = true
+
+[mcp_servers.echo.env]
+FOO = "bar"
+CLOUDFLARE_TUNNEL_TOKEN = "secret"
+"#;
+        let parsed: Result<Config, _> = toml::from_str(snake);
+        assert!(parsed.is_ok());
+        if let Ok(cfg) = parsed {
+            let entry = cfg.mcp_servers.get("echo");
+            assert!(entry.is_some());
+            if let Some(entry) = entry {
+                assert_eq!(entry.command, "echo-mcp");
+                assert_eq!(entry.args, vec!["--stdio"]);
+                assert_eq!(entry.cwd, Some(PathBuf::from("/tmp")));
+                assert!(entry.disabled);
+                let safe = entry.sanitized_env();
+                assert_eq!(safe.get("FOO").map(String::as_str), Some("bar"));
+                assert!(!safe.contains_key("CLOUDFLARE_TUNNEL_TOKEN"));
+            }
+        }
+
+        let camel = r#"
+[mcpServers.helper]
+command = "helper-mcp"
+"#;
+        let parsed_camel: Result<Config, _> = toml::from_str(camel);
+        assert!(parsed_camel.is_ok());
+        if let Ok(cfg) = parsed_camel {
+            assert!(cfg.mcp_servers.contains_key("helper"));
+        }
+    }
+
+    #[test]
+    fn scrubbed_env_and_server_name_validation() {
+        assert!(is_scrubbed_env_var("CLOUDFLARE_TUNNEL_TOKEN"));
+        assert!(is_scrubbed_env_var("cloudflare_tunnel_token"));
+        assert!(is_scrubbed_env_var("TUNNEL_TOKEN"));
+        assert!(is_scrubbed_env_var("SKYLATCH_CONFIG"));
+        assert!(!is_scrubbed_env_var("PATH"));
+
+        assert!(is_valid_mcp_server_name("github"));
+        assert!(is_valid_mcp_server_name("my-server_1"));
+        assert!(!is_valid_mcp_server_name(""));
+        assert!(!is_valid_mcp_server_name("bad__name"));
+        assert!(!is_valid_mcp_server_name("bad name"));
+        assert!(!is_valid_mcp_server_name("bad/name"));
     }
 }
