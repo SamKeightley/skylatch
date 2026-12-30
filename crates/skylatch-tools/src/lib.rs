@@ -82,3 +82,66 @@ pub fn build_mcp_server_with_reverts(
         server.with_registry(registry)
     }
 }
+
+/// Registers all 34 built-in `Skylatch` tools plus optional non-shadowing extra
+/// tool handlers (such as proxied downstream MCP server tools).
+pub fn build_mcp_server_with_extra_tools(
+    registry: WorkspaceRegistry,
+    audit: AuditLog,
+    approvals: Option<ApprovalBroker>,
+    reverts: RevertStore,
+    extra_handlers: Vec<Arc<dyn ToolHandler>>,
+) -> McpServer {
+    let server = build_mcp_server_with_reverts(registry, audit, approvals, reverts);
+    if !extra_handlers.is_empty() {
+        server.set_extra_tools(extra_handlers);
+    }
+    server
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{Value, json};
+    use skylatch_core::Config;
+    use skylatch_mcp::{BoxFuture, CallToolResult, ToolContext, ToolDefinition};
+
+    struct DummyTool(&'static str);
+
+    impl ToolHandler for DummyTool {
+        fn definition(&self) -> ToolDefinition {
+            ToolDefinition {
+                name: self.0.to_owned(),
+                description: "dummy".to_owned(),
+                input_schema: json!({"type": "object"}),
+                annotations: None,
+            }
+        }
+
+        fn call(&self, _args: Value, _ctx: ToolContext) -> BoxFuture<'_, CallToolResult> {
+            Box::pin(async { CallToolResult::text("dummy-ok") })
+        }
+    }
+
+    #[test]
+    fn extra_tools_cannot_shadow_builtin_34_tools() {
+        let registry = WorkspaceRegistry::new(Config::default(), None);
+        let audit = AuditLog::default();
+        let base = build_mcp_server(registry.clone(), audit.clone(), None);
+        let builtin_count = base.tool_count();
+        assert_eq!(builtin_count, 34);
+        assert!(base.builtin_tool_names().contains("list_repos"));
+
+        let server = build_mcp_server_with_extra_tools(
+            registry,
+            audit,
+            None,
+            RevertStore::default(),
+            vec![
+                Arc::new(DummyTool("list_repos")),
+                Arc::new(DummyTool("mock__echo")),
+            ],
+        );
+        assert_eq!(server.tool_count(), 35);
+    }
+}
