@@ -13,7 +13,7 @@ use skylatch_core::{
     PendingApproval, PermissionTier, RepositoryConfig, RevertStore, RevertSummary,
     SessionApprovalGrant, TunnelConfig, TunnelKind, WorkspaceRegistry,
 };
-use skylatch_mcp::{McpServer, SessionInfo};
+use skylatch_mcp::{ClientLimits, DownstreamMcpManager, McpServer, SessionInfo};
 use skylatch_tools::{
     build_mcp_server_with_reverts, create_managed_worktree, remove_managed_worktree,
 };
@@ -118,6 +118,7 @@ struct RunningHandles {
     dashboard_task: Option<JoinHandle<()>>,
     tunnel: Option<ActiveTunnel>,
     dashboard_url: Option<String>,
+    downstream: Option<DownstreamMcpManager>,
 }
 
 struct Inner {
@@ -325,11 +326,41 @@ impl BridgeController {
             }
         };
 
+        let downstream = if cfg.mcp_servers.is_empty() {
+            None
+        } else {
+            let reserved = self.mcp.builtin_tool_names();
+            let limits = ClientLimits {
+                request_timeout: std::time::Duration::from_secs(cfg.commands.timeout_secs.clamp(5, 300)),
+                ..ClientLimits::default()
+            };
+            let manager = DownstreamMcpManager::start_all(&cfg.mcp_servers, &reserved, limits).await;
+            for status in manager.statuses() {
+                if status.connected {
+                    tracing::info!(
+                        server = %status.name,
+                        tools = status.tool_count,
+                        note = status.error.as_deref().unwrap_or(""),
+                        "Connected downstream MCP server"
+                    );
+                } else {
+                    warn!(
+                        server = %status.name,
+                        error = status.error.as_deref().unwrap_or("unknown error"),
+                        "Failed to start downstream MCP server"
+                    );
+                }
+            }
+            self.mcp.set_extra_tools(manager.tool_handlers());
+            Some(manager)
+        };
+
         let new_handles = RunningHandles {
             mcp_task,
             dashboard_task,
             tunnel,
             dashboard_url,
+            downstream,
         };
 
         let rejected = match self.inner.lock() {
@@ -348,6 +379,10 @@ impl BridgeController {
         };
 
         if let Some(handles) = rejected {
+            if let Some(downstream) = handles.downstream {
+                self.mcp.clear_extra_tools();
+                downstream.shutdown().await;
+            }
             if let Some(active) = handles.tunnel {
                 active.shutdown().await;
             }
@@ -373,6 +408,10 @@ impl BridgeController {
         }
 
         if let Some(handles) = taken {
+            if let Some(downstream) = handles.downstream {
+                self.mcp.clear_extra_tools();
+                downstream.shutdown().await;
+            }
             if let Some(tunnel) = handles.tunnel {
                 tunnel.shutdown().await;
             }

@@ -1,6 +1,6 @@
 //! Stateful MCP JSON-RPC dispatcher, handler traits, and session tracking.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, RwLock};
@@ -24,6 +24,8 @@ use crate::protocol::{
 
 /// Boxed `Send` future returned by dynamic MCP handlers.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+type ExtraToolRegistry = (HashMap<String, Arc<dyn ToolHandler>>, Vec<String>);
 
 /// Contextual metadata and side-channel emitters passed into every tool execution.
 #[derive(Debug, Clone)]
@@ -173,6 +175,7 @@ pub struct McpServer {
     instructions: String,
     tools: Arc<HashMap<String, Arc<dyn ToolHandler>>>,
     tool_order: Arc<Vec<String>>,
+    extra_tools: Arc<RwLock<ExtraToolRegistry>>,
     resources: Option<Arc<dyn ResourceHandler>>,
     prompts: Option<Arc<dyn PromptHandler>>,
     sessions: Arc<RwLock<HashMap<String, SessionInfo>>>,
@@ -210,6 +213,7 @@ impl McpServer {
             instructions: instructions.into(),
             tools: Arc::new(map),
             tool_order: Arc::new(order),
+            extra_tools: Arc::new(RwLock::new((HashMap::new(), Vec::new()))),
             resources,
             prompts,
             sessions: Arc::new(RwLock::new(HashMap::new())),
@@ -294,9 +298,48 @@ impl McpServer {
         })
     }
 
-    /// Returns the number of registered MCP tools.
+    /// Returns the number of registered MCP tools (built-in plus any proxied downstream tools).
     pub fn tool_count(&self) -> usize {
-        self.tools.len()
+        let extra = self
+            .extra_tools
+            .read()
+            .map_or(0, |guard| guard.0.len());
+        self.tools.len() + extra
+    }
+
+    /// Returns the set of built-in tool names registered via [`Self::new`].
+    pub fn builtin_tool_names(&self) -> HashSet<String> {
+        self.tools.keys().cloned().collect()
+    }
+
+    /// Replaces the dynamic extra (e.g. proxied downstream MCP) tool handlers.
+    ///
+    /// Any handler whose name collides with a built-in tool or an earlier extra
+    /// tool is skipped so built-in tools can never be shadowed.
+    pub fn set_extra_tools(&self, handlers: Vec<Arc<dyn ToolHandler>>) {
+        let mut map = HashMap::with_capacity(handlers.len());
+        let mut order = Vec::with_capacity(handlers.len());
+        for handler in handlers {
+            let name = handler.definition().name;
+            if self.tools.contains_key(&name) || map.contains_key(&name) {
+                continue;
+            }
+            order.push(name.clone());
+            map.insert(name, handler);
+        }
+        if let Ok(mut guard) = self.extra_tools.write() {
+            *guard = (map, order);
+        }
+        self.notify_tools_changed();
+    }
+
+    /// Removes all dynamic extra tool handlers and notifies connected clients.
+    pub fn clear_extra_tools(&self) {
+        if let Ok(mut guard) = self.extra_tools.write() {
+            guard.0.clear();
+            guard.1.clear();
+        }
+        self.notify_tools_changed();
     }
 
     /// Dispatches a single [`JsonRpcRequest`] and returns the optional response
@@ -341,11 +384,19 @@ impl McpServer {
                 new_session_id: None,
             },
             "tools/list" => {
-                let defs: Vec<ToolDefinition> = self
+                let mut defs: Vec<ToolDefinition> = self
                     .tool_order
                     .iter()
                     .filter_map(|name| self.tools.get(name).map(|h| h.definition()))
                     .collect();
+                if let Ok(guard) = self.extra_tools.read() {
+                    defs.extend(
+                        guard
+                            .1
+                            .iter()
+                            .filter_map(|name| guard.0.get(name).map(|h| h.definition())),
+                    );
+                }
                 DispatchOutcome {
                     response: Some(JsonRpcResponse::ok(request.id, json!({ "tools": defs }))),
                     new_session_id: None,
@@ -562,7 +613,13 @@ impl McpServer {
             }
         };
 
-        let Some(handler) = self.tools.get(&params.name) else {
+        let handler = self.tools.get(&params.name).cloned().or_else(|| {
+            self.extra_tools
+                .read()
+                .ok()
+                .and_then(|guard| guard.0.get(&params.name).cloned())
+        });
+        let Some(handler) = handler else {
             return JsonRpcResponse::err(
                 request.id,
                 McpError::NotFound(format!("unknown tool '{}'", params.name)).to_json_rpc(),
