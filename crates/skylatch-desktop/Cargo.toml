@@ -25,3 +25,6 @@ skylatch-ui.workspace = true
 rfd.workspace = true
 tokio.workspace = true
 tracing-subscriber.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+tray-icon = "0.24"

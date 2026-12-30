@@ -8,6 +8,7 @@
 #![forbid(unsafe_code)]
 
 mod app;
+mod tray;
 mod views;
 
 use std::process::ExitCode;
