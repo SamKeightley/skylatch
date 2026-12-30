@@ -130,7 +130,7 @@ impl SkylatchApp {
         let tray = match SystemTray::new() {
             Ok(t) => Some(t),
             Err(err) => {
-                eprintln!("warning: system tray unavailable: {err}");
+                tracing::warn!("system tray unavailable: {err}");
                 None
             }
         };

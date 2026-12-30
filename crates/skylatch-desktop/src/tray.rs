@@ -330,6 +330,8 @@ pub struct SystemTray {
     copy_url_item: tray_icon::menu::MenuItem,
     last_spec: Option<TrayMenuSpec>,
     last_badge: Option<IconBadge>,
+    registered: bool,
+    retried_visible: bool,
 }
 
 #[cfg(windows)]
@@ -378,12 +380,23 @@ impl SystemTray {
             .build()
             .map_err(|e| format!("failed to create Windows system tray icon: {e}"))?;
 
+        let registered = tray_icon.rect().is_some();
+        if registered {
+            tracing::info!("Windows system tray icon registered");
+        } else {
+            tracing::warn!(
+                "Windows tray icon built, but Shell_NotifyIconGetRect returned None (NIM_ADD may have failed)"
+            );
+        }
+
         Ok(Self {
             tray_icon,
             status_item,
             copy_url_item,
             last_spec: Some(initial_spec),
             last_badge: Some(IconBadge::from_phase(&initial_phase)),
+            registered,
+            retried_visible: false,
         })
     }
 
@@ -426,11 +439,26 @@ impl SystemTray {
 
     /// Updates menu status text, copy-URL enablement, tooltip, and icon badge when changed.
     pub fn sync(&mut self, phase: &BridgePhase, mcp_url: &str, pending_approvals: usize) {
+        if !self.registered && !self.retried_visible {
+            self.retried_visible = true;
+            let _ = self.tray_icon.set_visible(true);
+            self.registered = self.tray_icon.rect().is_some();
+            if self.registered {
+                tracing::info!("Windows system tray icon registered after visibility retry");
+            } else {
+                tracing::warn!(
+                    "Windows tray icon still unregistered after visibility retry (Shell_NotifyIconGetRect returned None)"
+                );
+            }
+        }
+
         let spec = TrayMenuSpec::from_snapshot(phase, mcp_url, pending_approvals);
         if self.last_spec.as_ref() != Some(&spec) {
             self.status_item.set_text(&spec.status_label);
             self.copy_url_item.set_enabled(spec.copy_url_enabled);
-            let _ = self.tray_icon.set_tooltip(Some(&spec.tooltip));
+            if let Err(err) = self.tray_icon.set_tooltip(Some(&spec.tooltip)) {
+                tracing::warn!("failed to update tray tooltip: {err}");
+            }
             self.last_spec = Some(spec);
         }
 
@@ -438,8 +466,11 @@ impl SystemTray {
         if self.last_badge != Some(badge) {
             let rgba = generate_tray_icon_rgba(phase);
             if let Ok(icon) = tray_icon::Icon::from_rgba(rgba, ICON_SIZE, ICON_SIZE) {
-                let _ = self.tray_icon.set_icon(Some(icon));
-                self.last_badge = Some(badge);
+                if let Err(err) = self.tray_icon.set_icon(Some(icon)) {
+                    tracing::warn!("failed to update tray icon: {err}");
+                } else {
+                    self.last_badge = Some(badge);
+                }
             }
         }
     }
