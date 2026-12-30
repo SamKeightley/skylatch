@@ -300,10 +300,7 @@ impl McpServer {
 
     /// Returns the number of registered MCP tools (built-in plus any proxied downstream tools).
     pub fn tool_count(&self) -> usize {
-        let extra = self
-            .extra_tools
-            .read()
-            .map_or(0, |guard| guard.0.len());
+        let extra = self.extra_tools.read().map_or(0, |guard| guard.0.len());
         self.tools.len() + extra
     }
 

@@ -350,10 +350,10 @@ impl SystemTray {
         let icon = tray_icon::Icon::from_rgba(rgba, ICON_SIZE, ICON_SIZE)
             .map_err(|e| format!("failed to build tray icon RGBA buffer: {e}"))?;
 
-        let status_item = MenuItem::with_id(MENU_ID_STATUS, &initial_spec.status_label, false, None);
+        let status_item =
+            MenuItem::with_id(MENU_ID_STATUS, &initial_spec.status_label, false, None);
         let show_item = MenuItem::with_id(MENU_ID_SHOW, "Show Skylatch", true, None);
-        let copy_url_item =
-            MenuItem::with_id(MENU_ID_COPY_URL, "Copy Connector URL", false, None);
+        let copy_url_item = MenuItem::with_id(MENU_ID_COPY_URL, "Copy Connector URL", false, None);
         let quit_item = MenuItem::with_id(MENU_ID_QUIT, "Quit", true, None);
 
         let menu = Menu::new();
@@ -388,11 +388,13 @@ impl SystemTray {
     }
 
     /// Returns whether the native tray icon is active on this platform.
+    #[allow(clippy::unused_self)]
     pub const fn is_active(&self) -> bool {
         true
     }
 
     /// Drains pending tray menu and tray icon click events.
+    #[allow(clippy::unused_self, clippy::needless_pass_by_ref_mut)]
     pub fn poll_actions(&mut self) -> Vec<TrayAction> {
         use tray_icon::menu::MenuEvent;
         use tray_icon::{MouseButton, MouseButtonState, TrayIconEvent};

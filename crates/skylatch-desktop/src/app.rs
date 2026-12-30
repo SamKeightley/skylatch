@@ -21,6 +21,7 @@ use skylatch_ui::{
     status_dot,
 };
 
+use crate::tray::{CloseDecision, SystemTray, TrayAction, TrayCloseState};
 use crate::views;
 
 /// Maximum comfortable reading width for the centered main canvas.
@@ -342,6 +343,10 @@ pub struct SkylatchApp {
     pub async_notice: Arc<Mutex<Option<(String, Tone)>>>,
     /// Currently visible toast message.
     pub toast: Option<Toast>,
+    /// Native system tray controller (`cfg(windows)` active, stub elsewhere).
+    tray: Option<SystemTray>,
+    /// Hide-to-tray vs exit state machine for OS window close events.
+    tray_close: TrayCloseState,
 }
 
 impl SkylatchApp {
@@ -393,6 +398,16 @@ impl SkylatchApp {
             ctx_for_doc.request_repaint();
         });
 
+        let tray = match SystemTray::new() {
+            Ok(t) => Some(t),
+            Err(err) => {
+                eprintln!("warning: system tray unavailable: {err}");
+                None
+            }
+        };
+        let tray_active = tray.as_ref().is_some_and(SystemTray::is_active);
+        let tray_close = TrayCloseState::new(tray_active);
+
         Ok(Self {
             runtime,
             controller,
@@ -420,6 +435,8 @@ impl SkylatchApp {
             approval_notes: HashMap::new(),
             async_notice: Arc::new(Mutex::new(None)),
             toast: None,
+            tray,
+            tray_close,
         })
     }
 
@@ -1239,6 +1256,43 @@ impl SkylatchApp {
         }
     }
 
+    fn handle_tray_and_close(&mut self, ctx: &egui::Context, snap: &BridgeSnapshot) {
+        let mut copy_url_toast = false;
+        if let Some(tray) = &mut self.tray {
+            tray.sync(&snap.phase, &snap.mcp_url, snap.pending_approvals.len());
+            for action in tray.poll_actions() {
+                match action {
+                    TrayAction::ShowWindow => {
+                        self.tray_close.on_show_requested();
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    }
+                    TrayAction::CopyConnectorUrl => {
+                        if !snap.mcp_url.trim().is_empty() {
+                            ctx.copy_text(snap.mcp_url.clone());
+                            copy_url_toast = true;
+                        }
+                    }
+                    TrayAction::Quit => {
+                        self.tray_close.on_quit_requested();
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                }
+            }
+        }
+        if copy_url_toast {
+            self.show_toast("Copied MCP Endpoint URL", Tone::Success);
+        }
+
+        if ctx.input(|i| i.viewport().close_requested())
+            && self.tray_close.on_close_requested() == CloseDecision::HideToTray
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        }
+    }
+
     fn render_toast(&mut self, ctx: &egui::Context, palette: Palette) {
         let Some(toast) = &self.toast else {
             return;
@@ -1272,6 +1326,8 @@ impl eframe::App for SkylatchApp {
 
         let palette = self.theme.palette();
         let snap = self.controller.snapshot();
+
+        self.handle_tray_and_close(ctx, &snap);
 
         if let Some((msg, tone)) = self.async_notice.lock().ok().and_then(|mut g| g.take()) {
             self.show_toast(msg, tone);
@@ -1361,6 +1417,7 @@ impl eframe::App for SkylatchApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.tray = None;
         self.runtime.block_on(self.controller.stop());
     }
 }

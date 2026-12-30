@@ -331,10 +331,13 @@ impl BridgeController {
         } else {
             let reserved = self.mcp.builtin_tool_names();
             let limits = ClientLimits {
-                request_timeout: std::time::Duration::from_secs(cfg.commands.timeout_secs.clamp(5, 300)),
+                request_timeout: std::time::Duration::from_secs(
+                    cfg.commands.timeout_secs.clamp(5, 300),
+                ),
                 ..ClientLimits::default()
             };
-            let manager = DownstreamMcpManager::start_all(&cfg.mcp_servers, &reserved, limits).await;
+            let manager =
+                DownstreamMcpManager::start_all(&cfg.mcp_servers, &reserved, limits).await;
             for status in manager.statuses() {
                 if status.connected {
                     tracing::info!(

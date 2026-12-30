@@ -749,13 +749,15 @@ for raw in sys.stdin:
             "must-be-stripped".to_owned(),
         );
         env.insert("TUNNEL_TOKEN".to_owned(), "must-be-stripped".to_owned());
-        env.insert(
-            "SKYLATCH_CONFIG".to_owned(),
-            "/must/be/stripped".to_owned(),
-        );
+        env.insert("SKYLATCH_CONFIG".to_owned(), "/must/be/stripped".to_owned());
+        let python_cmd = if cfg!(windows) { "python" } else { "python3" };
         McpServerConfig {
-            command: "python3".to_owned(),
-            args: vec!["-u".to_owned(), "-c".to_owned(), MOCK_SERVER_SCRIPT.to_owned()],
+            command: python_cmd.to_owned(),
+            args: vec![
+                "-u".to_owned(),
+                "-c".to_owned(),
+                MOCK_SERVER_SCRIPT.to_owned(),
+            ],
             env,
             cwd: None,
             disabled: false,
@@ -822,7 +824,10 @@ for raw in sys.stdin:
                 let parsed: Result<Value, _> = serde_json::from_str(text);
                 assert!(parsed.is_ok());
                 if let Ok(val) = parsed {
-                    assert_eq!(val.pointer("/args/msg").and_then(Value::as_str), Some("ping"));
+                    assert_eq!(
+                        val.pointer("/args/msg").and_then(Value::as_str),
+                        Some("ping")
+                    );
                     assert_eq!(
                         val.get("custom").and_then(Value::as_str),
                         Some("hello-world")

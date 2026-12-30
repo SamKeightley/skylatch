@@ -16,11 +16,8 @@ pub const DEFAULT_DASHBOARD_PORT: u16 = 7879;
 
 /// Sensitive host environment variables scrubbed before spawning any subprocess
 /// (including downstream stdio MCP servers).
-pub const SCRUBBED_ENV_VARS: &[&str] = &[
-    "CLOUDFLARE_TUNNEL_TOKEN",
-    "TUNNEL_TOKEN",
-    "SKYLATCH_CONFIG",
-];
+pub const SCRUBBED_ENV_VARS: &[&str] =
+    &["CLOUDFLARE_TUNNEL_TOKEN", "TUNNEL_TOKEN", "SKYLATCH_CONFIG"];
 
 /// Returns `true` if `name` matches one of [`SCRUBBED_ENV_VARS`] (ASCII case-insensitive).
 pub fn is_scrubbed_env_var(name: &str) -> bool {
