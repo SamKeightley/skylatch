@@ -10,9 +10,10 @@
 
 pub mod provision;
 
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 pub use provision::{
@@ -29,6 +30,8 @@ use tracing::{debug, info, warn};
 
 const CLOUDFLARED_STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
 const CLOUDFLARED_READY_MARKER: &str = "Registered tunnel connection";
+const TAILSCALE_STARTUP_GRACE: Duration = Duration::from_millis(750);
+const TAILSCALE_FUNNEL_ENABLE_PREFIX: &str = "https://login.tailscale.com/f/funnel";
 
 /// Convenience result alias for tunnel operations.
 pub type TunnelResult<T> = Result<T, TunnelError>;
@@ -365,15 +368,130 @@ async fn start_cloudflare_named(config: &TunnelConfig) -> TunnelResult<ActiveTun
     })
 }
 
+#[cfg(any(windows, test))]
+fn windows_tailscale_candidates(
+    program_files: Option<&str>,
+    program_files_x86: Option<&str>,
+    local_app_data: Option<&str>,
+) -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    for base in [program_files, program_files_x86, local_app_data]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        candidates.push(PathBuf::from(base).join("Tailscale").join("tailscale.exe"));
+    }
+    candidates.push(PathBuf::from(r"C:\Program Files\Tailscale\tailscale.exe"));
+    candidates
+}
+
+fn find_in_path(bin_name: &str) -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let candidate = dir.join(bin_name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+        #[cfg(windows)]
+        {
+            let exe = dir.join(format!("{bin_name}.exe"));
+            if exe.is_file() {
+                return Some(exe);
+            }
+        }
+    }
+    None
+}
+
+fn resolve_tailscale_from(
+    configured: Option<&str>,
+    path_hit: Option<PathBuf>,
+    fallback_candidates: &[PathBuf],
+) -> PathBuf {
+    if let Some(explicit) = configured.map(str::trim).filter(|s| !s.is_empty()) {
+        return PathBuf::from(explicit);
+    }
+
+    if let Some(found) = path_hit {
+        return found;
+    }
+
+    if let Some(existing) = fallback_candidates.iter().find(|p| p.is_file()) {
+        return existing.clone();
+    }
+
+    PathBuf::from("tailscale")
+}
+
+fn resolve_tailscale_binary(configured: Option<&str>) -> PathBuf {
+    let path_hit = find_in_path("tailscale");
+    #[cfg(windows)]
+    let fallbacks = windows_tailscale_candidates(
+        std::env::var("ProgramFiles").ok().as_deref(),
+        std::env::var("ProgramFiles(x86)").ok().as_deref(),
+        std::env::var("LOCALAPPDATA").ok().as_deref(),
+    );
+    #[cfg(not(windows))]
+    let fallbacks: Vec<PathBuf> = Vec::new();
+
+    resolve_tailscale_from(configured, path_hit, &fallbacks)
+}
+
+fn extract_tailscale_funnel_approval_url(output: &str) -> Option<String> {
+    let start = output.find(TAILSCALE_FUNNEL_ENABLE_PREFIX)?;
+    let rest = &output[start..];
+    let end = rest
+        .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | ')' | ']'))
+        .unwrap_or(rest.len());
+    let url = rest[..end].trim_end_matches(['.', ',', ';']);
+    if url.is_empty() {
+        None
+    } else {
+        Some(url.to_owned())
+    }
+}
+
+fn format_tailscale_funnel_error(stderr: &str, stdout: &str) -> TunnelError {
+    let combined = format!("{stderr}\n{stdout}");
+    if let Some(url) = extract_tailscale_funnel_approval_url(&combined) {
+        return TunnelError::ProcessFailed(format!(
+            "Tailscale Funnel is not enabled on this tailnet. Enable it at: {url}"
+        ));
+    }
+
+    let err_detail = stderr.trim();
+    if !err_detail.is_empty() {
+        return TunnelError::ProcessFailed(format!("tailscale funnel failed: {err_detail}"));
+    }
+
+    let out_detail = stdout.trim();
+    if !out_detail.is_empty() {
+        return TunnelError::ProcessFailed(format!("tailscale funnel failed: {out_detail}"));
+    }
+
+    TunnelError::ProcessFailed("tailscale funnel exited unexpectedly".to_owned())
+}
+
+fn append_captured_line(buffer: &Arc<Mutex<String>>, line: &str) {
+    if let Ok(mut buf) = buffer.lock() {
+        if !buf.is_empty() {
+            buf.push('\n');
+        }
+        buf.push_str(line);
+    }
+}
+
+fn read_captured_output(buffer: &Arc<Mutex<String>>) -> String {
+    buffer.lock().map(|b| b.clone()).unwrap_or_default()
+}
+
 async fn start_tailscale_funnel(
     config: &TunnelConfig,
     local_port: u16,
 ) -> TunnelResult<ActiveTunnel> {
-    let bin = config
-        .tailscale_bin
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or("tailscale");
+    let bin = resolve_tailscale_binary(config.tailscale_bin.as_deref());
 
     let public_url = if let Some(explicit) = config
         .public_url
@@ -383,21 +501,21 @@ async fn start_tailscale_funnel(
     {
         explicit.trim_end_matches('/').to_owned()
     } else {
-        discover_tailscale_dns_name(bin).await?
+        discover_tailscale_dns_name(&bin).await?
     };
 
     let port_arg = local_port.to_string();
-    let mut child = Command::new(bin)
+    let mut child = Command::new(&bin)
         .args(["funnel", &port_arg])
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true)
         .spawn()
         .map_err(|err| {
             if err.kind() == std::io::ErrorKind::NotFound {
                 TunnelError::BinaryNotFound {
-                    binary: bin.to_owned(),
+                    binary: bin.display().to_string(),
                     hint: "Install Tailscale from https://tailscale.com/download and enable Funnel on your tailnet.".to_owned(),
                 }
             } else {
@@ -407,13 +525,18 @@ async fn start_tailscale_funnel(
 
     let exited = Arc::new(AtomicBool::new(false));
     let shutting_down = Arc::new(AtomicBool::new(false));
-    if let Some(stderr) = child.stderr.take() {
+    let stderr_buf = Arc::new(Mutex::new(String::new()));
+    let stdout_buf = Arc::new(Mutex::new(String::new()));
+
+    let stderr_task = child.stderr.take().map(|stderr| {
         let exited_flag = Arc::clone(&exited);
         let shutting_down_flag = Arc::clone(&shutting_down);
+        let buf = Arc::clone(&stderr_buf);
         tokio::spawn(async move {
             let mut lines = BufReader::new(stderr).lines();
             while let Ok(Some(line)) = lines.next_line().await {
                 warn!(tailscale = %line);
+                append_captured_line(&buf, &line);
             }
             exited_flag.store(true, Ordering::Release);
             if !shutting_down_flag.load(Ordering::Acquire) {
@@ -422,7 +545,37 @@ async fn start_tailscale_funnel(
                     "tailscale stderr closed unexpectedly; tunnel process may have exited"
                 );
             }
-        });
+        })
+    });
+
+    let stdout_task = child.stdout.take().map(|stdout| {
+        let buf = Arc::clone(&stdout_buf);
+        tokio::spawn(async move {
+            let mut lines = BufReader::new(stdout).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                debug!(tailscale = %line);
+                append_captured_line(&buf, &line);
+            }
+        })
+    });
+
+    if let Ok(wait_result) = tokio::time::timeout(TAILSCALE_STARTUP_GRACE, child.wait()).await {
+        if let Some(task) = stderr_task {
+            let _ = tokio::time::timeout(Duration::from_millis(200), task).await;
+        }
+        if let Some(task) = stdout_task {
+            let _ = tokio::time::timeout(Duration::from_millis(200), task).await;
+        }
+
+        let stderr_text = read_captured_output(&stderr_buf);
+        let stdout_text = read_captured_output(&stdout_buf);
+        return match wait_result {
+            Ok(status) if status.success() => Err(TunnelError::ProcessFailed(
+                "tailscale funnel exited before establishing a tunnel".to_owned(),
+            )),
+            Ok(_) => Err(format_tailscale_funnel_error(&stderr_text, &stdout_text)),
+            Err(err) => Err(TunnelError::ProcessFailed(err.to_string())),
+        };
     }
 
     Ok(ActiveTunnel {
@@ -434,7 +587,7 @@ async fn start_tailscale_funnel(
     })
 }
 
-async fn discover_tailscale_dns_name(bin: &str) -> TunnelResult<String> {
+async fn discover_tailscale_dns_name(bin: &Path) -> TunnelResult<String> {
     let output = Command::new(bin)
         .args(["status", "--json"])
         .stdin(Stdio::null())
@@ -445,7 +598,7 @@ async fn discover_tailscale_dns_name(bin: &str) -> TunnelResult<String> {
         .map_err(|err| {
             if err.kind() == std::io::ErrorKind::NotFound {
                 TunnelError::BinaryNotFound {
-                    binary: bin.to_owned(),
+                    binary: bin.display().to_string(),
                     hint: "Install Tailscale from https://tailscale.com/download.".to_owned(),
                 }
             } else {
@@ -595,5 +748,82 @@ mod tests {
             res,
             Err(TunnelError::ProcessFailed(msg)) if msg.contains("timed out waiting")
         ));
+    }
+
+    #[test]
+    fn windows_tailscale_candidates_include_standard_locations() {
+        let candidates = windows_tailscale_candidates(
+            Some(r"D:\Apps"),
+            Some(r"D:\Apps (x86)"),
+            Some(r"C:\Users\dev\AppData\Local"),
+        );
+        assert_eq!(
+            candidates,
+            vec![
+                PathBuf::from(r"D:\Apps").join("Tailscale").join("tailscale.exe"),
+                PathBuf::from(r"D:\Apps (x86)")
+                    .join("Tailscale")
+                    .join("tailscale.exe"),
+                PathBuf::from(r"C:\Users\dev\AppData\Local")
+                    .join("Tailscale")
+                    .join("tailscale.exe"),
+                PathBuf::from(r"C:\Program Files\Tailscale\tailscale.exe"),
+            ]
+        );
+    }
+
+    #[test]
+    fn resolve_tailscale_prefers_explicit_then_path_then_fallback() {
+        let dir = std::env::temp_dir().join(format!("skylatch-ts-test-{}", uuid::Uuid::new_v4()));
+        assert!(std::fs::create_dir_all(&dir).is_ok());
+        let fallback = dir.join("tailscale.exe");
+        assert!(std::fs::write(&fallback, b"").is_ok());
+        let missing = dir.join("missing.exe");
+
+        assert_eq!(
+            resolve_tailscale_from(
+                Some("/custom/tailscale"),
+                Some(PathBuf::from("/usr/bin/tailscale")),
+                std::slice::from_ref(&fallback),
+            ),
+            PathBuf::from("/custom/tailscale")
+        );
+        assert_eq!(
+            resolve_tailscale_from(
+                None,
+                Some(PathBuf::from("/usr/bin/tailscale")),
+                std::slice::from_ref(&fallback),
+            ),
+            PathBuf::from("/usr/bin/tailscale")
+        );
+        assert_eq!(
+            resolve_tailscale_from(None, None, &[missing, fallback.clone()]),
+            fallback
+        );
+        assert_eq!(
+            resolve_tailscale_from(None, None, &[]),
+            PathBuf::from("tailscale")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extract_tailscale_funnel_approval_url_parses_link_from_output() {
+        let stderr = "Funnel is not enabled on your tailnet.\nTo enable, visit:\n\n\thttps://login.tailscale.com/f/funnel?node=n123abc456.\n";
+        let url = extract_tailscale_funnel_approval_url(stderr);
+        assert_eq!(
+            url.as_deref(),
+            Some("https://login.tailscale.com/f/funnel?node=n123abc456")
+        );
+
+        let err = format_tailscale_funnel_error("", stderr);
+        assert!(matches!(
+            err,
+            TunnelError::ProcessFailed(msg)
+                if msg.contains("https://login.tailscale.com/f/funnel?node=n123abc456")
+        ));
+
+        assert!(extract_tailscale_funnel_approval_url("generic failure").is_none());
     }
 }
