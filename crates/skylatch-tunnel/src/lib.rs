@@ -11,6 +11,8 @@
 pub mod provision;
 
 use std::process::Stdio;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 pub use provision::{
@@ -21,9 +23,12 @@ pub use provision::{
 use regex::Regex;
 use skylatch_core::{TunnelConfig, TunnelKind};
 use thiserror::Error;
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, BufReader, Lines};
 use tokio::process::{Child, Command};
 use tracing::{debug, info, warn};
+
+const CLOUDFLARED_STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
+const CLOUDFLARED_READY_MARKER: &str = "Registered tunnel connection";
 
 /// Convenience result alias for tunnel operations.
 pub type TunnelResult<T> = Result<T, TunnelError>;
@@ -62,6 +67,8 @@ pub struct ActiveTunnel {
     kind: TunnelKind,
     public_url: String,
     child: Option<Child>,
+    exited: Arc<AtomicBool>,
+    shutting_down: Arc<AtomicBool>,
 }
 
 impl ActiveTunnel {
@@ -80,12 +87,91 @@ impl ActiveTunnel {
         self.kind
     }
 
+    /// Returns `true` if the background monitor observed the tunnel subprocess exit.
+    pub fn has_exited(&self) -> bool {
+        self.exited.load(Ordering::Acquire)
+    }
+
     /// Cleanly shuts down the underlying tunnel subprocess, if any.
     pub async fn shutdown(mut self) {
+        self.shutting_down.store(true, Ordering::Release);
         if let Some(mut child) = self.child.take() {
             let _ = child.kill().await;
             let _ = child.wait().await;
         }
+    }
+}
+
+const fn cloudflare_quick_args(target: &str) -> [&str; 6] {
+    [
+        "tunnel",
+        "--no-autoupdate",
+        "--protocol",
+        "http2",
+        "--url",
+        target,
+    ]
+}
+
+const fn cloudflare_named_args() -> [&'static str; 5] {
+    ["tunnel", "--no-autoupdate", "--protocol", "http2", "run"]
+}
+
+fn is_cloudflared_connection_registered(line: &str) -> bool {
+    line.contains(CLOUDFLARED_READY_MARKER)
+}
+
+async fn wait_for_cloudflared_url<R: AsyncBufRead + Unpin>(
+    lines: &mut Lines<R>,
+    url_regex: &Regex,
+    timeout: Duration,
+) -> TunnelResult<String> {
+    tokio::time::timeout(timeout, async {
+        while let Ok(Some(line)) = lines.next_line().await {
+            debug!(cloudflared = %line);
+            if let Some(matched) = url_regex.find(&line) {
+                return Some(matched.as_str().to_owned());
+            }
+        }
+        None
+    })
+    .await
+    .map_err(|_| TunnelError::StartupTimeout {
+        provider: "Cloudflare Quick Tunnel",
+    })?
+    .ok_or_else(|| {
+        TunnelError::ProcessFailed(
+            "cloudflared exited before publishing a trycloudflare.com URL".to_owned(),
+        )
+    })
+}
+
+async fn wait_for_cloudflared_registered<R: AsyncBufRead + Unpin>(
+    lines: &mut Lines<R>,
+    timeout: Duration,
+) -> TunnelResult<()> {
+    let registered = tokio::time::timeout(timeout, async {
+        while let Ok(Some(line)) = lines.next_line().await {
+            debug!(cloudflared = %line);
+            if is_cloudflared_connection_registered(&line) {
+                return true;
+            }
+        }
+        false
+    })
+    .await
+    .map_err(|_| {
+        TunnelError::ProcessFailed(
+            "timed out waiting for cloudflared to register a tunnel connection".to_owned(),
+        )
+    })?;
+
+    if registered {
+        Ok(())
+    } else {
+        Err(TunnelError::ProcessFailed(
+            "cloudflared exited before registering a tunnel connection".to_owned(),
+        ))
     }
 }
 
@@ -119,6 +205,8 @@ fn start_direct(config: &TunnelConfig, local_port: u16) -> ActiveTunnel {
         kind: TunnelKind::None,
         public_url: url,
         child: None,
+        exited: Arc::new(AtomicBool::new(false)),
+        shutting_down: Arc::new(AtomicBool::new(false)),
     }
 }
 
@@ -132,7 +220,7 @@ async fn start_cloudflare_quick(
     info!(binary = %bin.display(), target = %target, "Starting Cloudflare Quick Tunnel (zero-account)");
 
     let mut child = Command::new(&bin)
-        .args(["tunnel", "--no-autoupdate", "--url", &target])
+        .args(cloudflare_quick_args(&target))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -157,44 +245,48 @@ async fn start_cloudflare_quick(
         .map_err(|e| TunnelError::ProcessFailed(e.to_string()))?;
 
     let mut lines = BufReader::new(stderr).lines();
-    let discovered = tokio::time::timeout(Duration::from_secs(30), async {
+    let url = match wait_for_cloudflared_url(&mut lines, &url_regex, CLOUDFLARED_STARTUP_TIMEOUT)
+        .await
+    {
+        Ok(url) => url,
+        Err(err) => {
+            let _ = child.kill().await;
+            return Err(err);
+        }
+    };
+
+    if let Err(err) = wait_for_cloudflared_registered(&mut lines, CLOUDFLARED_STARTUP_TIMEOUT).await
+    {
+        let _ = child.kill().await;
+        return Err(err);
+    }
+
+    let exited = Arc::new(AtomicBool::new(false));
+    let shutting_down = Arc::new(AtomicBool::new(false));
+    let exited_flag = Arc::clone(&exited);
+    let shutting_down_flag = Arc::clone(&shutting_down);
+
+    // Drain remaining stderr in background so the pipe buffer never blocks cloudflared.
+    tokio::spawn(async move {
         while let Ok(Some(line)) = lines.next_line().await {
             debug!(cloudflared = %line);
-            if let Some(matched) = url_regex.find(&line) {
-                return Some(matched.as_str().to_owned());
-            }
         }
-        None
-    })
-    .await;
+        exited_flag.store(true, Ordering::Release);
+        if !shutting_down_flag.load(Ordering::Acquire) {
+            warn!(
+                provider = "Cloudflare Quick Tunnel",
+                "cloudflared stderr closed unexpectedly; tunnel process may have exited"
+            );
+        }
+    });
 
-    match discovered {
-        Ok(Some(url)) => {
-            // Drain remaining stderr in background so the pipe buffer never blocks cloudflared.
-            tokio::spawn(async move {
-                while let Ok(Some(line)) = lines.next_line().await {
-                    debug!(cloudflared = %line);
-                }
-            });
-            Ok(ActiveTunnel {
-                kind: TunnelKind::CloudflareQuick,
-                public_url: url,
-                child: Some(child),
-            })
-        }
-        Ok(None) => {
-            let _ = child.kill().await;
-            Err(TunnelError::ProcessFailed(
-                "cloudflared exited before publishing a trycloudflare.com URL".to_owned(),
-            ))
-        }
-        Err(_) => {
-            let _ = child.kill().await;
-            Err(TunnelError::StartupTimeout {
-                provider: "Cloudflare Quick Tunnel",
-            })
-        }
-    }
+    Ok(ActiveTunnel {
+        kind: TunnelKind::CloudflareQuick,
+        public_url: url,
+        child: Some(child),
+        exited,
+        shutting_down,
+    })
 }
 
 async fn start_cloudflare_named(config: &TunnelConfig) -> TunnelResult<ActiveTunnel> {
@@ -226,7 +318,7 @@ async fn start_cloudflare_named(config: &TunnelConfig) -> TunnelResult<ActiveTun
         })?;
 
     let mut child = Command::new(&bin)
-        .args(["tunnel", "--no-autoupdate", "run"])
+        .args(cloudflare_named_args())
         .env("TUNNEL_TOKEN", &token)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -244,11 +336,22 @@ async fn start_cloudflare_named(config: &TunnelConfig) -> TunnelResult<ActiveTun
             }
         })?;
 
+    let exited = Arc::new(AtomicBool::new(false));
+    let shutting_down = Arc::new(AtomicBool::new(false));
     if let Some(stderr) = child.stderr.take() {
+        let exited_flag = Arc::clone(&exited);
+        let shutting_down_flag = Arc::clone(&shutting_down);
         tokio::spawn(async move {
             let mut lines = BufReader::new(stderr).lines();
             while let Ok(Some(line)) = lines.next_line().await {
                 debug!(cloudflared = %line);
+            }
+            exited_flag.store(true, Ordering::Release);
+            if !shutting_down_flag.load(Ordering::Acquire) {
+                warn!(
+                    provider = "Cloudflare Named Tunnel",
+                    "cloudflared stderr closed unexpectedly; tunnel process may have exited"
+                );
             }
         });
     }
@@ -257,6 +360,8 @@ async fn start_cloudflare_named(config: &TunnelConfig) -> TunnelResult<ActiveTun
         kind: TunnelKind::CloudflareNamed,
         public_url,
         child: Some(child),
+        exited,
+        shutting_down,
     })
 }
 
@@ -300,11 +405,22 @@ async fn start_tailscale_funnel(
             }
         })?;
 
+    let exited = Arc::new(AtomicBool::new(false));
+    let shutting_down = Arc::new(AtomicBool::new(false));
     if let Some(stderr) = child.stderr.take() {
+        let exited_flag = Arc::clone(&exited);
+        let shutting_down_flag = Arc::clone(&shutting_down);
         tokio::spawn(async move {
             let mut lines = BufReader::new(stderr).lines();
             while let Ok(Some(line)) = lines.next_line().await {
                 warn!(tailscale = %line);
+            }
+            exited_flag.store(true, Ordering::Release);
+            if !shutting_down_flag.load(Ordering::Acquire) {
+                warn!(
+                    provider = "Tailscale Funnel",
+                    "tailscale stderr closed unexpectedly; tunnel process may have exited"
+                );
             }
         });
     }
@@ -313,6 +429,8 @@ async fn start_tailscale_funnel(
         kind: TunnelKind::TailscaleFunnel,
         public_url,
         child: Some(child),
+        exited,
+        shutting_down,
     })
 }
 
@@ -362,6 +480,7 @@ async fn discover_tailscale_dns_name(bin: &str) -> TunnelResult<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::AsyncWriteExt;
 
     #[tokio::test]
     async fn direct_tunnel_defaults_to_localhost() {
@@ -374,6 +493,7 @@ mod tests {
         if let Ok(active) = active {
             assert_eq!(active.public_url(), "http://127.0.0.1:7878");
             assert_eq!(active.mcp_endpoint_url(), "http://127.0.0.1:7878/mcp");
+            assert!(!active.has_exited());
         }
     }
 
@@ -390,5 +510,90 @@ mod tests {
             assert_eq!(active.public_url(), "https://forge.example.com");
             assert_eq!(active.mcp_endpoint_url(), "https://forge.example.com/mcp");
         }
+    }
+
+    #[test]
+    fn cloudflare_quick_args_include_http2_protocol() {
+        let args = cloudflare_quick_args("http://127.0.0.1:7878");
+        assert_eq!(
+            args,
+            [
+                "tunnel",
+                "--no-autoupdate",
+                "--protocol",
+                "http2",
+                "--url",
+                "http://127.0.0.1:7878",
+            ]
+        );
+    }
+
+    #[test]
+    fn cloudflare_named_args_include_http2_protocol() {
+        let args = cloudflare_named_args();
+        assert_eq!(
+            args,
+            ["tunnel", "--no-autoupdate", "--protocol", "http2", "run"]
+        );
+    }
+
+    #[test]
+    fn readiness_marker_matches_registered_connection_line() {
+        assert!(is_cloudflared_connection_registered(
+            "2026-12-30T10:00:00Z INF Registered tunnel connection connIndex=0 protocol=http2"
+        ));
+        assert!(!is_cloudflared_connection_registered(
+            "2026-12-30T10:00:00Z INF Requesting new quick Tunnel on trycloudflare.com..."
+        ));
+    }
+
+    #[tokio::test]
+    async fn wait_for_cloudflared_url_and_registration_succeed() {
+        let log = concat!(
+            "INF Requesting new quick Tunnel\n",
+            "INF |  https://example-test-123.trycloudflare.com  |\n",
+            "INF Initializing tunnel\n",
+            "INF Registered tunnel connection connIndex=0 protocol=http2\n",
+        );
+        let mut lines = BufReader::new(log.as_bytes()).lines();
+        let url_regex = Regex::new(r"https://[a-zA-Z0-9-]+\.trycloudflare\.com");
+        assert!(url_regex.is_ok());
+        if let Ok(url_regex) = url_regex {
+            let url = wait_for_cloudflared_url(&mut lines, &url_regex, Duration::from_secs(1)).await;
+            assert!(url.is_ok());
+            assert_eq!(
+                url.ok().as_deref(),
+                Some("https://example-test-123.trycloudflare.com")
+            );
+
+            let registered =
+                wait_for_cloudflared_registered(&mut lines, Duration::from_secs(1)).await;
+            assert!(registered.is_ok());
+        }
+    }
+
+    #[tokio::test]
+    async fn wait_for_cloudflared_registered_fails_on_early_eof() {
+        let log = "INF Initializing tunnel\n";
+        let mut lines = BufReader::new(log.as_bytes()).lines();
+        let res = wait_for_cloudflared_registered(&mut lines, Duration::from_secs(1)).await;
+        assert!(matches!(
+            res,
+            Err(TunnelError::ProcessFailed(msg)) if msg.contains("exited before registering")
+        ));
+    }
+
+    #[tokio::test]
+    async fn wait_for_cloudflared_registered_fails_on_timeout() {
+        let (mut writer, reader) = tokio::io::duplex(64);
+        let mut lines = BufReader::new(reader).lines();
+        let write_result = writer.write_all(b"INF Still connecting...\n").await;
+        assert!(write_result.is_ok());
+
+        let res = wait_for_cloudflared_registered(&mut lines, Duration::from_millis(50)).await;
+        assert!(matches!(
+            res,
+            Err(TunnelError::ProcessFailed(msg)) if msg.contains("timed out waiting")
+        ));
     }
 }
